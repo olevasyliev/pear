@@ -15,6 +15,7 @@ final class SystemAudioCapture {
     private var procID: AudioDeviceIOProcID?
     private var file: AVAudioFile?
     private var outputListener: AudioObjectPropertyListenerBlock?
+    private var rateListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
     private var restartGeneration = 0
 
     func start(makeSegment: @escaping () -> URL) throws {
@@ -51,11 +52,9 @@ final class SystemAudioCapture {
 
         var streamDescription = AudioStreamBasicDescription()
         try readProperty(tap, kAudioTapPropertyFormat, into: &streamDescription, "read the tap format")
-        guard let format = AVAudioFormat(streamDescription: &streamDescription) else {
-            throw RecorderError.unsupportedFormat
-        }
 
-        let outputUID = try deviceUID(try defaultOutputDevice())
+        let output = try defaultOutputDevice()
+        let outputUID = try deviceUID(output)
         let aggregateDescription: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Pear Tap",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
@@ -74,6 +73,16 @@ final class SystemAudioCapture {
                   "create the capture device")
         aggregateID = aggregate
 
+        // The tap describes itself as 48 kHz, but buffers arrive at the output device's rate (44.1 kHz on wired EarPods).
+        // Trusting the tap's number makes the other side play too fast and drift away from the microphone track.
+        var rate = Float64(0)
+        try readProperty(aggregate, kAudioDevicePropertyNominalSampleRate, into: &rate, "read the capture sample rate")
+        if rate > 0 { streamDescription.mSampleRate = rate }
+        guard let format = AVAudioFormat(streamDescription: &streamDescription) else {
+            throw RecorderError.unsupportedFormat
+        }
+        listenForRateChanges(of: output)
+
         guard let url = makeSegment?() else { return }
         let file = try AVAudioFile(forWriting: url, settings: int16FileSettings(for: format),
                                    commonFormat: format.commonFormat, interleaved: format.isInterleaved)
@@ -91,6 +100,7 @@ final class SystemAudioCapture {
     }
 
     private func stopCapture() {
+        stopListeningForRateChanges()
         if aggregateID != unknownObject {
             if let procID {
                 AudioDeviceStop(aggregateID, procID)
@@ -126,6 +136,21 @@ final class SystemAudioCapture {
         self.outputListener = nil
     }
 
+    /// A call app can switch the same device to another rate mid-call; a file has one rate, so that needs a new segment.
+    private func listenForRateChanges(of device: AudioObjectID) {
+        var address = nominalRateAddress
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scheduleRestart() }
+        guard AudioObjectAddPropertyListenerBlock(device, &address, control, block) == noErr else { return }
+        rateListener = (device, block)
+    }
+
+    private func stopListeningForRateChanges() {
+        guard let rateListener else { return }
+        var address = nominalRateAddress
+        AudioObjectRemovePropertyListenerBlock(rateListener.device, &address, control, rateListener.block)
+        self.rateListener = nil
+    }
+
     /// Runs on `control`. Device switches arrive in bursts, so wait for them to settle.
     private func scheduleRestart() {
         restartGeneration += 1
@@ -154,6 +179,11 @@ final class SystemAudioCapture {
 
 private var defaultOutputAddress = AudioObjectPropertyAddress(
     mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain)
+
+private var nominalRateAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioDevicePropertyNominalSampleRate,
     mScope: kAudioObjectPropertyScopeGlobal,
     mElement: kAudioObjectPropertyElementMain)
 
